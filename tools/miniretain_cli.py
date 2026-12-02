@@ -201,8 +201,15 @@ def build_reading_guide(job_dir: Path, slug: str, job_id: str, result_meta: dict
         "",
     ]
 
-    for page in doc.get("pages", []):
-        pno = page.get("page_number", page.get("number", 0) + 1)
+    for idx, page in enumerate(doc.get("pages", [])):
+        if page.get("page_number") is not None:
+            pno = int(page["page_number"])
+        elif page.get("page_index") is not None:
+            pno = int(page["page_index"]) + 1
+        elif page.get("number") is not None:
+            pno = int(page["number"]) + 1
+        else:
+            pno = idx + 1
         lines.append(f"### 第 {pno} 页")
         for blk in page.get("blocks", []):
             bid = blk.get("block_id") or blk.get("id") or ""
