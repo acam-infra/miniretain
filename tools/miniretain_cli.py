@@ -187,13 +187,24 @@ def build_reading_guide(job_dir: Path, slug: str, job_id: str, result_meta: dict
     llm_m = result_meta.get("llm", {})
     ren_m = result_meta.get("render", {})
 
+    ocr_provider = str(ocr_m.get("provider", "auto"))
+    paddle_svc = ocr_m.get("paddle_service")
+    model_version = paddle_svc.get("model_version") if isinstance(paddle_svc, dict) else None
+    ocr_label = f"{ocr_provider} ({model_version})" if model_version else ocr_provider
+    routed_providers = ocr_m.get("routed_providers")
+    route_suffix = (
+        f"，路由 `{json.dumps(routed_providers, ensure_ascii=False)}`"
+        if routed_providers
+        else ""
+    )
+
     lines = [
         f"# {slug} — Miniretain 双语精读速览报告",
         "",
         "## 1. 翻译与排版对账摘要",
         f"- **Job ID**: `{job_id}`",
         f"- **总页数**: `{len(doc.get('pages', []))}` 页",
-        f"- **OCR 后端与统计**: `{ocr_m.get('provider', 'auto')}`，识别 `{ocr_m.get('blocks', 0)}` 块，路由 `{json.dumps(ocr_m.get('routed_providers', {}), ensure_ascii=False)}`（耗时 `{ocr_m.get('stage_wall_ms', 0)} ms`）",
+        f"- **OCR 后端与统计**: `{ocr_label}`，识别 `{ocr_m.get('blocks', 0)}` 块{route_suffix}（耗时 `{ocr_m.get('stage_wall_ms', 0)} ms`）",
         f"- **LLM 翻译统计**: 已译 `{llm_m.get('translated', 0)} / {llm_m.get('translatable', 0)}` 块，原位保源 `{llm_m.get('preserved', 0)}` 块，批次 `{llm_m.get('batches', 0)}`，重试 `{llm_m.get('retries', 0)}`（耗时 `{llm_m.get('stage_wall_ms', 0)} ms`）",
         f"- **Typst 渲染统计**: 严格落版 `{ren_m.get('placed', 0)}` 块，原位保源 `{ren_m.get('preserved', 0)}` 块，未落版 `{ren_m.get('unplaced', 0)}` 块，失败 `{ren_m.get('failed', 0)}` 块（引擎 `{ren_m.get('typst_version', 'typst 0.15.1')}`，耗时 `{ren_m.get('stage_wall_ms', 0)} ms`）",
         "",

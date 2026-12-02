@@ -55,3 +55,41 @@ def test_build_reading_guide_page_number_precedence_and_fallback(tmp_path: Path)
     md = cli.build_reading_guide(tmp_path, "demo", "job-2", {})
     headings = [line for line in md.splitlines() if line.startswith("### ")]
     assert headings == ["### 第 5 页", "### 第 6 页", "### 第 3 页"]
+
+
+def test_build_reading_guide_omits_empty_routed_providers_and_shows_model_version(tmp_path: Path):
+    cli = _load_cli_module()
+    doc = {"version": "document.v1", "pages": [{"page_index": 0, "blocks": []}]}
+    (tmp_path / "document.v1.json").write_text(json.dumps(doc), encoding="utf-8")
+    (tmp_path / "translation.payload.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+
+    meta = {
+        "ocr": {
+            "provider": "mineru",
+            "blocks": 285,
+            "stage_wall_ms": 57080,
+            "routed_providers": {},
+            "paddle_service": {"provider": "mineru", "model_version": "vlm"},
+        }
+    }
+    md = cli.build_reading_guide(tmp_path, "dualmap", "job-3", meta)
+    assert "`mineru (vlm)`，识别 `285` 块（耗时 `57080 ms`）" in md
+    assert "路由 {}" not in md
+
+
+def test_build_reading_guide_renders_non_empty_routed_providers(tmp_path: Path):
+    cli = _load_cli_module()
+    doc = {"version": "document.v1", "pages": [{"page_index": 0, "blocks": []}]}
+    (tmp_path / "document.v1.json").write_text(json.dumps(doc), encoding="utf-8")
+    (tmp_path / "translation.payload.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+
+    meta = {
+        "ocr": {
+            "provider": "auto",
+            "blocks": 120,
+            "stage_wall_ms": 3200,
+            "routed_providers": {"pymupdf": 10, "paddle-http": 2},
+        }
+    }
+    md = cli.build_reading_guide(tmp_path, "mixed", "job-4", meta)
+    assert '`auto`，识别 `120` 块，路由 `{"pymupdf": 10, "paddle-http": 2}`（耗时 `3200 ms`）' in md

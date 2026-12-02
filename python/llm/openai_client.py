@@ -284,7 +284,9 @@ class OpenAICompatLLMClient:
             f"verbatim and accurate (never drop subscripts/superscripts or emit raw LaTeX commands outside $...$); "
             f"(2) Preserve any inline Markdown bold **...** and italic *...* markers around the corresponding "
             f"translated terms or paragraph lead-in headings (e.g., '**Batching.**' -> '**批处理。**', '*continuous batching*' -> '*连续批处理*'); "
-            f"(3) Use natural, concise academic {target_lang}, translating strictly each block's own words within its block_id without moving clauses across block_ids; "
+            f"(3) Use natural, concise academic {target_lang} "
+            f"(use idiomatic target-language syntax for comparatives and multipliers, e.g., '比 B 高 1.21×' rather than literal calques like '1.21× 高于 B'), "
+            f"translating strictly each block's own words within its block_id without moving clauses across block_ids; "
             f"(4) Reply with ONLY a valid JSON object mapping every exact block_id -> translation (do not omit any block_id)."
             f"{ctx_section}\n{lines}"
         )
