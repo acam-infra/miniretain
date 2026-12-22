@@ -253,6 +253,8 @@ def process_single_paper(
     target_lang: str,
     summary: bool,
     cfg_path: Path | None,
+    poll_timeout_s: float = 3600.0,
+    skip_existing: bool = False,
 ) -> dict[str, Any]:
     opener = _no_proxy_opener()
     code, health = api_json(opener, "GET", f"{api_base}/health")
@@ -273,6 +275,18 @@ def process_single_paper(
     }
 
     t0 = time.time()
+    cn_dst_pre = out_dir / f"{slug}_CN.pdf"
+    if skip_existing and cn_dst_pre.exists():
+        print(f"[miniretain-cli] Skipping existing output: {cn_dst_pre}", file=sys.stderr)
+        return {
+            "source": source,
+            "slug": slug,
+            "status": "succeeded",
+            "skipped": True,
+            "output_cn_pdf": str(cn_dst_pre),
+            "output_bilingual_pdf": str(out_dir / f"{slug}_Side-by-Side.pdf") if (out_dir / f"{slug}_Side-by-Side.pdf").exists() else None,
+            "reading_guide_md": str(out_dir / f"{slug}_Reading_Guide.md") if (out_dir / f"{slug}_Reading_Guide.md").exists() else None,
+        }
     code, job = api_json(opener, "POST", f"{api_base}/v1/jobs", req_body)
     if code not in (200, 202) or "id" not in job:
         raise RuntimeError(f"Failed to submit job ({code}) for {source}: {job}")
@@ -301,6 +315,16 @@ def process_single_paper(
                 "api_base": api_base,
                 "job": status_obj,
                 "diagnostics": res_err,
+            }
+        if poll_timeout_s > 0 and elapsed >= poll_timeout_s:
+            return {
+                "source": source,
+                "slug": slug,
+                "job_id": job_id,
+                "status": "failed",
+                "api_base": api_base,
+                "error": f"poll timeout after {elapsed:.1f}s (last status={st}, stage={stage})",
+                "job": status_obj,
             }
         time.sleep(2.0)
 
@@ -365,7 +389,11 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=None, help="Per-job LLM concurrency")
     parser.add_argument("--no-strict", action="store_true", help="Disable strict layout overflow check and allow partial LLM fallbacks")
     parser.add_argument("--allow-partial", action="store_true", help="Allow job completion with source-preserved fallback when individual LLM blocks fail")
-    parser.add_argument("--summary", action="store_true", default=True, help="Generate structured Markdown reading guide")
+    parser.add_argument("--recursive", action="store_true", help="Recursively scan subdirectories for --batch-dir (case-insensitive *.pdf)")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip papers whose <slug>_CN.pdf already exists in --out-dir")
+    parser.add_argument("--poll-timeout", type=float, default=3600.0, help="Max seconds to poll a single job before failing (0 = no limit, default: 3600)")
+    parser.add_argument("--summary", dest="summary", action="store_true", default=True, help="Generate structured Markdown reading guide (default)")
+    parser.add_argument("--no-summary", dest="summary", action="store_false", help="Skip generating Markdown reading guide")
     args = parser.parse_args()
 
     all_sources: list[str] = list(args.sources or [])
@@ -377,7 +405,8 @@ def main() -> int:
                 all_sources.append(s)
     if args.batch_dir:
         bd = Path(args.batch_dir).expanduser()
-        for p in sorted(bd.glob("*.pdf")):
+        it = bd.rglob("*") if args.recursive else bd.iterdir()
+        for p in sorted(p for p in it if p.is_file() and p.suffix.lower() == ".pdf"):
             all_sources.append(str(p.resolve()))
     if not all_sources:
         parser.error("Provide at least one source (PDF path, URL, or arXiv ID) or --batch-file / --batch-dir")
@@ -453,6 +482,8 @@ def main() -> int:
             target_lang=target_lang,
             summary=args.summary,
             cfg_path=cfg_path,
+            poll_timeout_s=args.poll_timeout,
+            skip_existing=args.skip_existing,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("status") == "succeeded" else 3
@@ -477,6 +508,8 @@ def main() -> int:
                 target_lang=target_lang,
                 summary=args.summary,
                 cfg_path=cfg_path,
+                poll_timeout_s=args.poll_timeout,
+                skip_existing=args.skip_existing,
             ): src
             for src in all_sources
         }
