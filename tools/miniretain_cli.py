@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import importlib.util
 import itertools
 import json
 import os
@@ -32,6 +33,35 @@ from typing import Any
 
 ARXIV_ID_RE = re.compile(r"^(?:arXiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$", re.IGNORECASE)
 ALLOWED_OCR_PROVIDERS = ("auto", "pymupdf", "mineru", "paddle-cloud", "paddle-http", "paddle-cpu", "stub")
+
+
+def compile_summary_pdf(guide_path: Path, out_pdf: Path) -> dict[str, Any]:
+    """Render ``guide_path`` into ``out_pdf`` via the sibling summary-PDF module.
+
+    Deliberately never raises: a documentation-only PDF must not turn a
+    successful translation job (already paid for in OCR + LLM time) into a
+    failure. The outcome is reported in ``batch_summary.json`` instead.
+    """
+    if not guide_path.exists():
+        return {"status": "failed", "reason": f"reading guide missing: {guide_path}"}
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "miniretain_summary_pdf", Path(__file__).resolve().with_name("miniretain_summary_pdf.py")
+        )
+        if spec is None or spec.loader is None:  # pragma: no cover - packaging guard
+            raise ImportError("cannot load miniretain_summary_pdf.py")
+        module = importlib.util.module_from_spec(spec)
+        # dataclasses resolve their module through sys.modules during class
+        # creation; without this registration exec_module dies on
+        # "'NoneType' object has no attribute '__dict__'".
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        print(f"[miniretain-cli] Rendering summary PDF: {out_pdf.name}", file=sys.stderr)
+        stats = module.compile_pdf(guide_path, out_pdf)
+    except Exception as exc:  # noqa: BLE001 - report, never abort the job
+        print(f"[miniretain-cli] summary PDF failed for {guide_path.name}: {exc}", file=sys.stderr)
+        return {"status": "failed", "output": str(out_pdf), "error": str(exc)}
+    return {"status": "succeeded", "output": str(out_pdf), **stats.as_dict()}
 
 
 def _no_proxy_opener() -> urllib.request.OpenerDirector:
@@ -255,6 +285,7 @@ def process_single_paper(
     cfg_path: Path | None,
     poll_timeout_s: float = 3600.0,
     skip_existing: bool = False,
+    summary_pdf: bool = False,
 ) -> dict[str, Any]:
     opener = _no_proxy_opener()
     code, health = api_json(opener, "GET", f"{api_base}/health")
@@ -276,8 +307,16 @@ def process_single_paper(
 
     t0 = time.time()
     cn_dst_pre = out_dir / f"{slug}_CN.pdf"
+    guide_pre = out_dir / f"{slug}_Reading_Guide.md"
+    summary_pdf_dst = out_dir / f"{slug}_Summary.pdf"
     if skip_existing and cn_dst_pre.exists():
         print(f"[miniretain-cli] Skipping existing output: {cn_dst_pre}", file=sys.stderr)
+        # --summary-pdf with an existing <slug>_CN.pdf must still be able to
+        # back-fill a missing <slug>_Summary.pdf straight from the guide on
+        # disk — no OCR/LLM re-run.
+        summary_pdf_info = None
+        if summary_pdf and summary:
+            summary_pdf_info = compile_summary_pdf(guide_pre, summary_pdf_dst)
         return {
             "source": source,
             "slug": slug,
@@ -285,7 +324,8 @@ def process_single_paper(
             "skipped": True,
             "output_cn_pdf": str(cn_dst_pre),
             "output_bilingual_pdf": str(out_dir / f"{slug}_Side-by-Side.pdf") if (out_dir / f"{slug}_Side-by-Side.pdf").exists() else None,
-            "reading_guide_md": str(out_dir / f"{slug}_Reading_Guide.md") if (out_dir / f"{slug}_Reading_Guide.md").exists() else None,
+            "reading_guide_md": str(guide_pre) if guide_pre.exists() else None,
+            "summary_pdf": summary_pdf_info,
         }
     code, job = api_json(opener, "POST", f"{api_base}/v1/jobs", req_body)
     if code not in (200, 202) or "id" not in job:
@@ -350,6 +390,10 @@ def process_single_paper(
         if guide_md:
             guide_dst.write_text(guide_md, encoding="utf-8")
 
+    summary_pdf_info = None
+    if summary_pdf and summary:
+        summary_pdf_info = compile_summary_pdf(guide_dst, out_dir / f"{slug}_Summary.pdf")
+
     return {
         "source": source,
         "slug": slug,
@@ -363,6 +407,7 @@ def process_single_paper(
         "output_cn_pdf": str(cn_dst) if cn_dst.exists() else str(cn_src),
         "output_bilingual_pdf": str(merged_dst) if merged_dst.exists() else str(merged_src),
         "reading_guide_md": str(guide_dst) if guide_dst.exists() else None,
+        "summary_pdf": summary_pdf_info,
         "ocr": result_meta.get("ocr"),
         "llm": result_meta.get("llm"),
         "render": render_info,
@@ -394,6 +439,17 @@ def main() -> int:
     parser.add_argument("--poll-timeout", type=float, default=3600.0, help="Max seconds to poll a single job before failing (0 = no limit, default: 3600)")
     parser.add_argument("--summary", dest="summary", action="store_true", default=True, help="Generate structured Markdown reading guide (default)")
     parser.add_argument("--no-summary", dest="summary", action="store_false", help="Skip generating Markdown reading guide")
+    parser.add_argument(
+        "--summary-pdf",
+        dest="summary_pdf",
+        action="store_true",
+        default=False,
+        help=(
+            "Also render a compact A4 精读总结卡 <slug>_Summary.pdf from the generated "
+            "<slug>_Reading_Guide.md (needs pandoc + typst, no extra OCR/LLM calls). "
+            "With --skip-existing, back-fills the PDF from an existing guide."
+        ),
+    )
     args = parser.parse_args()
 
     all_sources: list[str] = list(args.sources or [])
@@ -484,6 +540,7 @@ def main() -> int:
             cfg_path=cfg_path,
             poll_timeout_s=args.poll_timeout,
             skip_existing=args.skip_existing,
+            summary_pdf=args.summary_pdf,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("status") == "succeeded" else 3
@@ -510,6 +567,7 @@ def main() -> int:
                 cfg_path=cfg_path,
                 poll_timeout_s=args.poll_timeout,
                 skip_existing=args.skip_existing,
+                summary_pdf=args.summary_pdf,
             ): src
             for src in all_sources
         }
