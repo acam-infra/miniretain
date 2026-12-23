@@ -55,6 +55,7 @@ from typing import Any
 
 GUIDE_SUFFIX = "_Reading_Guide.md"
 SUMMARY_SUFFIX = "_Summary.pdf"
+AI_SUMMARY_SUFFIX = "_AI_Summary.md"
 
 # ---------------------------------------------------------------------------
 # Math normalisation (paper-pipeline parity)
@@ -305,7 +306,7 @@ def preamble(title: str, subtitle: str, source_label: str) -> str:
     )
   }},
 )
-#set text(font: ("Noto Serif CJK SC", "Noto Serif", "DejaVu Serif"), size: 9.5pt, lang: "zh", region: "cn")
+#set text(font: ("Noto Sans CJK SC", "LXGW WenKai", "Noto Sans", "DejaVu Sans"), size: 9.4pt, lang: "zh", region: "cn", cjk-latin-spacing: auto)
 #show math.equation: set text(font: ("New Computer Modern Math", "Latin Modern Math", "DejaVu Serif"))
 #set par(justify: true, leading: 0.9em, spacing: 0.82em)
 #set list(indent: 1.3em, body-indent: 0.5em, spacing: 0.5em)
@@ -454,6 +455,7 @@ class CompileStats:
     size_bytes: int = 0
     elapsed_s: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    ai_summary: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -462,6 +464,7 @@ class CompileStats:
             "size_mb": round(self.size_bytes / (1024 * 1024), 3),
             "elapsed_s": round(self.elapsed_s, 3),
             "warnings": self.warnings,
+            "ai_summary": self.ai_summary,
         }
 
 
@@ -478,6 +481,162 @@ def _which(command: str) -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Optional LLM causal-deconstruction summary (paper-pipeline parity)
+# ---------------------------------------------------------------------------
+
+# Extracted from the archived paper-pipeline 8-section causal decomposition:
+# every sentence must open with an evidence tag and close with a page marker,
+# so the rendered card stays auditable instead of reading as free-floating prose.
+LLM_SUMMARY_PROMPT = """你是资深论文精读编辑。请把下面这份论文双语精读导读，重写成一份**因果解构式**中文精读总结。
+
+硬性要求：
+1. 严格使用下列 8 个二级标题，顺序不可变、不可增减：
+## 1. 一句话总览
+## 2. 根问题与研究动机
+## 3. 现有方法为何不够
+## 4. 核心洞见与关键假设
+## 5. 系统设计与关键机制
+## 6. 关键实验结果与消融
+## 7. 局限性与适用边界
+## 8. 速读索引与核心术语表
+2. 每一句陈述**句首必须**标注证据来源，只能取这四个标签之一：
+   `[作者明确陈述]` · `[实验支持]` · `[基于文中逻辑的推断]` · `[背景知识]`
+3. 凡是来自论文正文的事实，**句末**追加页码标注 `[页码：N]`（N 取自导读中的 `第 N 页`）。
+4. 保留导读中的关键数字、指标、公式符号；数学公式用 `$...$`（行内）或 `$$...$$`（独立成行）。
+5. 不要写参考文献、不要写目录、不要复述原文大段译文；总长度控制在 1200~2000 字。
+6. 第 8 节用表格列出 5~10 个核心术语（术语 / 含义 / 首次出现页码）。
+
+直接输出 Markdown 正文，不要任何前言或收尾说明。
+
+================ 论文精读导读 ================
+{guide}
+"""
+
+
+def _load_llm_config(config_path: Path | None) -> dict[str, str]:
+    """Read llm.base_url / api_key / model from miniretain.yaml without PyYAML.
+
+    The file is a flat two-level YAML document; a regex walk over the ``llm:``
+    block is enough and avoids adding a dependency to a stdlib-only tool.
+    Env vars override everything so the CLI stays scriptable.
+    """
+    cfg: dict[str, str] = {
+        "base_url": "http://127.0.0.1:8083/v1",
+        "model": "gemini-3.6-flash",
+        "api_key": "",
+        "timeout": "300",
+    }
+    candidates = [config_path] if config_path else [
+        Path("/home/ccds/miniretain/miniretain.yaml"),
+        Path.home() / "miniretain" / "miniretain.yaml",
+        Path.home() / ".config" / "miniretain" / "cli.yaml",
+    ]
+    for candidate in candidates:
+        if not candidate or not candidate.is_file():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        block = re.search(r"(?ms)^llm:\s*\n(?P<body>(?:[ \t]+.*\n?)*)", text)
+        if not block:
+            continue
+        body = block.group("body")
+        for key, pattern in (
+            ("base_url", r"^\s+base_url:\s*[\"']?(?P<v>[^\"'\n]+)"),
+            ("model", r"^\s+model:\s*[\"']?(?P<v>[^\"'\n]+)"),
+            ("api_key_file", r"^\s+api_key_file:\s*[\"']?(?P<v>[^\"'\n]+)"),
+            ("api_key", r"^\s+api_key:\s*[\"']?(?P<v>[^\"'\n]+)"),
+            ("timeout_ms", r"^\s+timeout_ms:\s*[\"']?(?P<v>[^\"'\n]+)"),
+        ):
+            found = re.search(pattern, body, re.MULTILINE)
+            if not found:
+                continue
+            value = found.group("v").strip()
+            if key == "api_key_file":
+                key_file = Path(value).expanduser()
+                if key_file.is_file():
+                    cfg["api_key"] = key_file.read_text(encoding="utf-8").strip()
+            elif key == "timeout_ms":
+                try:
+                    cfg["timeout"] = str(max(30, int(value) // 1000))
+                except ValueError:
+                    pass
+            else:
+                cfg[key] = value
+        break
+
+    env_key = os.environ.get("MINIRETAIN_LLM_API_KEY")
+    if env_key:
+        cfg["api_key"] = env_key.strip()
+    for env_name, field in (
+        ("MINIRETAIN_LLM_BASE_URL", "base_url"),
+        ("MINIRETAIN_LLM_MODEL", "model"),
+    ):
+        override = os.environ.get(env_name)
+        if override:
+            cfg[field] = override.strip()
+    return cfg
+
+
+def _call_llm(messages: list[dict[str, str]], cfg: dict[str, str], model: str) -> str:
+    """POST to the local OpenAI-compatible gateway with proxies disabled.
+
+    The gateway is on 127.0.0.1; any inherited http(s)_proxy would route a
+    loopback call through the proxy pool and fail, so ProxyHandler({}) is
+    mandatory here, not an optimisation.
+    """
+    import urllib.request
+
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    payload = json.dumps(
+        {"model": model, "messages": messages, "temperature": 0.3, "stream": False},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    timeout = float(cfg.get("timeout", "300"))
+    with opener.open(request, timeout=timeout) as response:
+        body = json.loads(response.read().decode("utf-8"))
+    choices = body.get("choices") or []
+    if not choices:
+        raise SummaryPdfError(f"LLM gateway returned no choices: {str(body)[:300]}")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    if not content.strip():
+        raise SummaryPdfError("LLM gateway returned an empty completion")
+    return content.strip()
+
+
+def generate_llm_summary(
+    guide_path: Path,
+    *,
+    config_path: Path | None = None,
+    model: str | None = None,
+) -> str:
+    """Turn a Reading Guide into an 8-section causal-deconstruction summary."""
+    markdown = guide_path.read_text(encoding="utf-8")
+    cfg = _load_llm_config(config_path)
+    use_model = model or cfg["model"]
+    # The guide can be hundreds of KB; keep the prompt bounded so the local
+    # gateway does not silently truncate from the front (which would drop the
+    # abstract and the problem statement).
+    budget = 40000
+    if len(markdown) > budget:
+        markdown = markdown[:budget] + "\n\n…（导读已截断，请基于以上内容总结）"
+    messages = [
+        {
+            "role": "system",
+            "content": "你是严谨的学术论文精读编辑，只依据给定导读作答，绝不编造论文未提及的实验或数字。",
+        },
+        {"role": "user", "content": LLM_SUMMARY_PROMPT.replace("{guide}", markdown)},
+    ]
+    return _call_llm(messages, cfg, use_model)
 
 
 def markdown_to_typst(markdown: str, pandoc_command: str) -> tuple[str, list[str]]:
@@ -506,17 +665,79 @@ def markdown_to_typst(markdown: str, pandoc_command: str) -> tuple[str, list[str
 _TITLE_LINE_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 
 
+_CORE_TITLE_RE = re.compile(
+    r"^[-*]\s+\*\*\[TITLE[^\]]*\]\*\*\s*(?P<value>.+?)\s*$", re.MULTILINE
+)
+
+
+def _clean_core_title(raw: str) -> str:
+    """Pull the paper title out of a `[TITLE · pXbY]` bullet's value.
+
+    The bullet looks like ``**区域 p0b0000**: The real title`` or
+    ``**[TITLE · `p0b0000`]** 真实标题``; the raw OCR/TITLE segment is often
+    prefixed with an English stub such as
+    ``how distributed inference is executed, ... SpaceMoE: Towards ...``,
+    so prefer the longest sentence-like clause after a `Title:`/`标题:` marker
+    when one is present.
+    """
+    value = re.sub(r"[`*]", "", raw).strip()
+    # `原文: `...`` / `Title: ...` follow-ups carry the canonical string.
+    followup = re.search(r"(?:原文|标题|Title)\s*[：:]\s*(?P<t>.+)$", value)
+    if followup:
+        value = followup.group("t").strip().strip("`")
+    value = re.sub(r"\s+", " ", value).strip(" ·—-")
+    # The TITLE bullet sometimes carries the paper's opening sentence before
+    # the actual title (pandoc concatenated them):
+    # "分布式推理的执行方式带来了新的挑战与机遇。SpaceMoE：面向…"
+    # A concrete "<Name>：/:" colon later in the string marks where the title
+    # starts, so drop the leading prose when a colon-delimited title follows.
+    if "：" in value or ":" in value:
+        idx = min(
+            (i for i in (value.find("："), value.find(":")) if i > 0),
+            default=-1,
+        )
+        head = value[:idx]
+        # Only strip sentences that read as prose (not part of the title itself).
+        if idx > 0 and ("。" in head or "，" in head):
+            value = value[head.rfind("。") + 1 :].strip() if "。" in head else value[idx:].strip()
+    return value
+
+
 def derive_title(markdown: str, fallback: str) -> tuple[str, str]:
-    """Split the guide's H1 into a readable title and its source label."""
+    """Split the guide's H1 into a readable title and its source label.
+
+    A Miniretain H1 is ``# arxiv_2407_00079 — Miniretain 双语精读速览报告``: the
+    left half is a slug, not a title. Printing that as the cover headline and
+    repeating it in the header reads as a bug, so when the H1 degenerates to a
+    slug/Miniretain boilerplate we lift the paper's real title from the
+    guide's `[TITLE · ...]` bullet instead and keep the slug as source label.
+    """
     match = _TITLE_LINE_RE.search(markdown)
-    if not match:
-        return fallback, ""
-    raw = match.group(1).strip()
-    # Miniretain guides use "<arxiv_id> — Miniretain 双语精读速览报告".
-    parts = re.split(r"\s+[—–-]\s+", raw, maxsplit=1)
-    if len(parts) == 2 and parts[0].strip():
-        return parts[1].strip(), parts[0].strip()
-    return raw, ""
+    raw = match.group(1).strip() if match else ""
+    heading, heading_source = "", ""
+    if raw:
+        # Miniretain guides use "<arxiv_id> — Miniretain 双语精读速览报告".
+        parts = re.split(r"\s+[—–-]\s+", raw, maxsplit=1)
+        if len(parts) == 2 and parts[0].strip():
+            heading, heading_source = parts[1].strip(), parts[0].strip()
+        else:
+            heading = raw
+
+    core_match = _CORE_TITLE_RE.search(markdown)
+    core = _clean_core_title(core_match.group("value")) if core_match else ""
+
+    degenerated = (
+        not heading
+        or "miniretain" in heading.lower()
+        or re.fullmatch(r"arxiv[_\-\s]*[\d_v.\-]+", heading, re.IGNORECASE) is not None
+    )
+    if degenerated and core:
+        return core, heading_source or fallback
+    if heading:
+        return heading, heading_source
+    if core:
+        return core, fallback
+    return fallback, ""
 
 
 _META_BULLET_RE = re.compile(
@@ -525,18 +746,31 @@ _META_BULLET_RE = re.compile(
 
 
 def extract_meta(markdown: str, limit: int = 4) -> dict[str, str]:
-    """Lift the guide's 对账摘要 bullets into header chips."""
+    """Lift the guide's 对账摘要 bullets into header chips.
+
+    Values are noise-stripped before clipping: a raw `[:38]` slice cut
+    `LLM 翻译统计` mid-word at `(耗时 1` and kept an empty `路由 {}`, both of
+    which looked like corruption on the cover.
+    """
     chips: dict[str, str] = {}
     for match in _META_BULLET_RE.finditer(markdown):
         label = match.group("label").strip()
         value = re.sub(r"[`*]", "", match.group("value")).strip()
+        # Drop timing parentheticals, routing dicts and batch/retry counters
+        # that carry no meaning on a cover card.
+        value = re.sub(r"[（(]\s*耗时[^）)]*[）)]", "", value)
+        value = re.sub(r"路由\s*\{[^}]*\}", "", value)
+        value = re.sub(r"批次\s*\d+\s*[，,]?\s*重试\s*\d+", "", value)
         # Guide values routinely contain Typst-hostile fragments —
         # `路由 {"pymupdf": [0, 1, 2]}` would be interpolated straight into a
-        # string literal and abort the compile with "expected comma". Strip
-        # double quotes and collapse whitespace, then clip.
+        # string literal and abort the compile with "expected comma".
         value = value.replace('"', "'").replace("\\", "/")
-        value = re.sub(r"\s+", " ", value)[:38].strip()
-        if value:
+        # Collapse the punctuation left behind by the strips above.
+        value = re.sub(r"[（(]\s*[）)]", "", value)
+        value = re.sub(r"[\s，,、]+", " ", value).strip(" \u3002\uff0c,\u3001")
+        if len(value) > 36:
+            value = value[:36].rstrip(" \u3002\uff0c,\u3001") + "\u2026"
+        if value and re.search(r"[^\W\d_]", value):
             chips[label] = value
         if len(chips) >= limit:
             break
@@ -563,16 +797,36 @@ def build_typst_source(
     *,
     title: str | None = None,
     pandoc_command: str,
+    preserve_citations: bool = False,
 ) -> tuple[str, list[str]]:
+    """Assemble the full Typst document for one markdown file.
+
+    ``preserve_citations`` keeps inline ``[页码：N]`` markers. In a Reading
+    Guide they are redundant per-block section labels and are stripped; in an
+    LLM causal-deconstruction summary they are the required evidence
+    citations, so stripping them would silently delete every provenance
+    anchor the user asked for.
+    """
     markdown = guide_path.read_text(encoding="utf-8")
     fallback_title = guide_path.name[: -len(GUIDE_SUFFIX)] if guide_path.name.endswith(GUIDE_SUFFIX) else guide_path.stem
     derived_title, source_label = derive_title(markdown, fallback_title)
     header_title = (title or derived_title or fallback_title).strip()
     meta = extract_meta(markdown)
-    body_md = _strip_page_annotations(_strip_h1(markdown))
+    body_md = _strip_h1(markdown)
+    if not preserve_citations:
+        body_md = _strip_page_annotations(body_md)
     body_typ, warnings = markdown_to_typst(body_md, pandoc_command)
     document = "\n\n".join(
-        part for part in (preamble(header_title, source_label or header_title, source_label or header_title).strip(), _cover(header_title, source_label, source_label, meta).strip(), body_typ.strip()) if part
+        # Header left = provenance slug, right = the paper title. Passing the
+        # slug to both slots printed the arXiv id twice on every page and a
+        # third time on the cover; the right slot carries the real title.
+        part
+        for part in (
+            preamble(header_title, header_title, source_label).strip(),
+            _cover(header_title, source_label, source_label, meta).strip(),
+            body_typ.strip(),
+        )
+        if part
     )
     return document + "\n", warnings
 
@@ -586,8 +840,16 @@ def compile_pdf(
     pandoc_command: str | None = None,
     typst_command: str | None = None,
     timeout_s: float = 300.0,
+    llm_summary: bool = False,
+    llm_model: str | None = None,
+    config_path: Path | None = None,
 ) -> CompileStats:
-    """Render ``guide_path`` into ``out_pdf`` and return compile statistics."""
+    """Render ``guide_path`` into ``out_pdf`` and return compile statistics.
+
+    With ``llm_summary`` the guide is first rewritten by the LLM into an
+    8-section causal deconstruction, cached as ``<slug>_AI_Summary.md`` beside
+    the guide, and *that* markdown is what gets rendered.
+    """
     pandoc = pandoc_command or _which("pandoc")
     typst = typst_command or _which("typst")
     if not pandoc:
@@ -599,7 +861,27 @@ def compile_pdf(
         raise SummaryPdfError("typst not found (expected ~/.local/bin/typst, Typst 0.15.x).")
 
     t0 = time.time()
-    typst_source, warnings = build_typst_source(guide_path, title=title, pandoc_command=pandoc)
+    render_source = guide_path
+    ai_summary_path: Path | None = None
+    if llm_summary:
+        base = guide_path.name[: -len(GUIDE_SUFFIX)] if guide_path.name.endswith(GUIDE_SUFFIX) else guide_path.stem
+        ai_summary_path = guide_path.parent / f"{base}{AI_SUMMARY_SUFFIX}"
+        if ai_summary_path.is_file() and ai_summary_path.stat().st_size > 0:
+            print(f"[miniretain-summary-pdf] reusing {ai_summary_path.name}", file=sys.stderr)
+        else:
+            print(f"[miniretain-summary-pdf] LLM summary: {guide_path.name}", file=sys.stderr)
+            summary_md = generate_llm_summary(
+                guide_path, config_path=config_path, model=llm_model
+            )
+            ai_summary_path.write_text(summary_md + "\n", encoding="utf-8")
+        render_source = ai_summary_path
+
+    typst_source, warnings = build_typst_source(
+        render_source,
+        title=title,
+        pandoc_command=pandoc,
+        preserve_citations=llm_summary,
+    )
     out_pdf = out_pdf.expanduser().resolve()
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -607,7 +889,7 @@ def compile_pdf(
     # both the guide directory (where relative image paths resolve) and the
     # output directory, which is often an unrelated /tmp scratch dir. Use the
     # common ancestor of both, never a single one of them.
-    guide_dir = guide_path.expanduser().resolve().parent
+    guide_dir = render_source.expanduser().resolve().parent
     root = Path(os.path.commonpath([str(guide_dir), str(out_pdf.parent)]))
     while not guide_dir.is_relative_to(root):  # pragma: no cover - defensive
         root = root.parent
@@ -649,6 +931,7 @@ def compile_pdf(
         size_bytes=out_pdf.stat().st_size,
         elapsed_s=time.time() - t0,
         warnings=warnings,
+        ai_summary=str(ai_summary_path) if ai_summary_path else None,
     )
     return stats
 
@@ -696,6 +979,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--pandoc", default=None, help="Explicit pandoc executable path")
     parser.add_argument("--typst", default=None, help="Explicit typst executable path")
     parser.add_argument("--timeout", type=float, default=300.0, help="Per-document compile timeout in seconds (default: 300)")
+    parser.add_argument(
+        "--llm-summary",
+        action="store_true",
+        help=(
+            "Rewrite the guide into an 8-section causal deconstruction with the local "
+            "LLM gateway first (<slug>_AI_Summary.md, reused when present), then render "
+            "that. Requires miniretain.yaml llm.base_url + api_key_file."
+        ),
+    )
+    parser.add_argument("--llm-model", default=None, help="Override the LLM model (default: llm.model from config)")
+    parser.add_argument("--config", default=None, help="Path to miniretain.yaml (default: auto-discover)")
     parser.add_argument("--json", action="store_true", help="Emit the structured summary as JSON only")
     return parser.parse_args(argv)
 
@@ -765,6 +1059,9 @@ def main(argv: list[str] | None = None) -> int:
                     pandoc_command=args.pandoc,
                     typst_command=args.typst,
                     timeout_s=args.timeout,
+                    llm_summary=args.llm_summary,
+                    llm_model=args.llm_model,
+                    config_path=Path(args.config).expanduser() if args.config else None,
                 )
             except SummaryPdfError as exc:
                 return {"guide": str(guide), "output": str(out_pdf), "status": "failed", "error": str(exc)}
@@ -819,6 +1116,9 @@ def main(argv: list[str] | None = None) -> int:
             pandoc_command=args.pandoc,
             typst_command=args.typst,
             timeout_s=args.timeout,
+            llm_summary=args.llm_summary,
+            llm_model=args.llm_model,
+            config_path=Path(args.config).expanduser() if args.config else None,
         )
     except SummaryPdfError as exc:
         summary = {

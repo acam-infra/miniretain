@@ -35,7 +35,14 @@ ARXIV_ID_RE = re.compile(r"^(?:arXiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$", re.IGNORECAS
 ALLOWED_OCR_PROVIDERS = ("auto", "pymupdf", "mineru", "paddle-cloud", "paddle-http", "paddle-cpu", "stub")
 
 
-def compile_summary_pdf(guide_path: Path, out_pdf: Path) -> dict[str, Any]:
+def compile_summary_pdf(
+    guide_path: Path,
+    out_pdf: Path,
+    *,
+    llm_summary: bool = False,
+    llm_model: str | None = None,
+    config_path: Path | None = None,
+) -> dict[str, Any]:
     """Render ``guide_path`` into ``out_pdf`` via the sibling summary-PDF module.
 
     Deliberately never raises: a documentation-only PDF must not turn a
@@ -57,7 +64,13 @@ def compile_summary_pdf(guide_path: Path, out_pdf: Path) -> dict[str, Any]:
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         print(f"[miniretain-cli] Rendering summary PDF: {out_pdf.name}", file=sys.stderr)
-        stats = module.compile_pdf(guide_path, out_pdf)
+        stats = module.compile_pdf(
+            guide_path,
+            out_pdf,
+            llm_summary=llm_summary,
+            llm_model=llm_model,
+            config_path=config_path,
+        )
     except Exception as exc:  # noqa: BLE001 - report, never abort the job
         print(f"[miniretain-cli] summary PDF failed for {guide_path.name}: {exc}", file=sys.stderr)
         return {"status": "failed", "output": str(out_pdf), "error": str(exc)}
@@ -286,6 +299,7 @@ def process_single_paper(
     poll_timeout_s: float = 3600.0,
     skip_existing: bool = False,
     summary_pdf: bool = False,
+    llm_summary: bool = False,
 ) -> dict[str, Any]:
     opener = _no_proxy_opener()
     code, health = api_json(opener, "GET", f"{api_base}/health")
@@ -316,7 +330,13 @@ def process_single_paper(
         # disk — no OCR/LLM re-run.
         summary_pdf_info = None
         if summary_pdf and summary:
-            summary_pdf_info = compile_summary_pdf(guide_pre, summary_pdf_dst)
+            summary_pdf_info = compile_summary_pdf(
+                guide_pre,
+                summary_pdf_dst,
+                llm_summary=llm_summary,
+                llm_model=llm_req.get("model"),
+                config_path=cfg_path,
+            )
         return {
             "source": source,
             "slug": slug,
@@ -392,7 +412,13 @@ def process_single_paper(
 
     summary_pdf_info = None
     if summary_pdf and summary:
-        summary_pdf_info = compile_summary_pdf(guide_dst, out_dir / f"{slug}_Summary.pdf")
+        summary_pdf_info = compile_summary_pdf(
+            guide_dst,
+            out_dir / f"{slug}_Summary.pdf",
+            llm_summary=llm_summary,
+            llm_model=llm_req.get("model"),
+            config_path=cfg_path,
+        )
 
     return {
         "source": source,
@@ -448,6 +474,17 @@ def main() -> int:
             "Also render a compact A4 精读总结卡 <slug>_Summary.pdf from the generated "
             "<slug>_Reading_Guide.md (needs pandoc + typst, no extra OCR/LLM calls). "
             "With --skip-existing, back-fills the PDF from an existing guide."
+        ),
+    )
+    parser.add_argument(
+        "--llm-summary",
+        dest="llm_summary",
+        action="store_true",
+        default=False,
+        help=(
+            "With --summary-pdf, first rewrite the guide into an 8-section causal "
+            "deconstruction via the local LLM gateway (<slug>_AI_Summary.md), then render "
+            "that. Adds one LLM call per paper."
         ),
     )
     args = parser.parse_args()
@@ -541,6 +578,7 @@ def main() -> int:
             poll_timeout_s=args.poll_timeout,
             skip_existing=args.skip_existing,
             summary_pdf=args.summary_pdf,
+            llm_summary=args.llm_summary,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("status") == "succeeded" else 3
@@ -568,6 +606,7 @@ def main() -> int:
                 poll_timeout_s=args.poll_timeout,
                 skip_existing=args.skip_existing,
                 summary_pdf=args.summary_pdf,
+                llm_summary=args.llm_summary,
             ): src
             for src in all_sources
         }
