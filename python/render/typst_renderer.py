@@ -211,7 +211,10 @@ def _looks_like_currency_span(inner: str, after_char: str = "") -> bool:
         return True
     if re.match(r"^\d[\d,.\s]*(?:[-–—]|to|and|or)?$", inner, re.IGNORECASE):
         return True
-    if re.match(r"^\d", inner) and not any(ch in inner for ch in r"\^_{}=<>"):
+    if re.match(r"^\d", inner) and not (
+        re.search(r"[\\^_{}=<>]|[+\-−*]\s*[A-Za-z0-9\\(]", inner)
+        or re.fullmatch(r"\d+(?:\.\d+)?\+", inner)
+    ):
         return True
     if re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", inner) and "\\" not in inner:
         return True
@@ -456,6 +459,16 @@ def _render_non_url_expr(segment: str, *, use_mitex: bool, soft_break: bool = Fa
     n = len(segs)
     for idx, (kind, content) in enumerate(segs):
         if kind == "inline_math":
+            _plain_sec = re.fullmatch(r"(?:\\S|§)\s*([\d.]+)?", content.strip())
+            _plain_pct = re.fullmatch(r"([<>~≈≤≥]?\s*\d+(?:\.\d+)?)\s*\\%", content.strip())
+            if _plain_sec:
+                sec_txt = "§" + (_plain_sec.group(1) or "")
+                parts.append(_render_styled_text_literal(sec_txt))
+                continue
+            if _plain_pct:
+                pct_txt = _plain_pct.group(1).strip() + "%"
+                parts.append(_render_styled_text_literal(pct_txt))
+                continue
             pure_sup = is_pure_superscript(content)
             need_left_gap = False
             if idx > 0 and segs[idx - 1][0] == "text":
@@ -1669,7 +1682,9 @@ def _render_typst_flow(
         font_list = f'("{font}", "Noto Serif CJK SC", "Libertinus Serif", "Droid Sans Fallback")'
 
     cn_typ = workdir / "document_cn.typ"
+    use_mitex_flow = bool(find_typst_package_cache_dir())
     cn_lines = [
+        *(["#import \"@preview/mitex:0.2.7\": mi, mitex"] if use_mitex_flow else []),
         '#set page(',
         '  paper: "a4",',
         '  margin: (x: 2cm, y: 2.2cm),',
@@ -1692,11 +1707,11 @@ def _render_typst_flow(
         trans = (it.get("translation") or "").strip()
         if not trans:
             continue
-        escaped = escape_typst(trans)
+        rich_expr = typst_rich_text_expr(trans, use_mitex=use_mitex_flow) if use_mitex_flow else escape_typst(trans)
         if i == 0 and len(trans) < 80 and not trans.endswith(("。", "！", "？", ".")):
-            cn_lines.append(f'= {escaped}\n')
+            cn_lines.append(f'#heading[{rich_expr}]\n')
         else:
-            cn_lines.append(f'#par[{escaped}]\n')
+            cn_lines.append(f'#par[{rich_expr}]\n')
         placed += 1
 
     cn_typ.write_text("\n".join(cn_lines), encoding="utf-8")
@@ -1706,6 +1721,7 @@ def _render_typst_flow(
 
     bi_typ = workdir / "document_bilingual.typ"
     bi_lines = [
+        *(["#import \"@preview/mitex:0.2.7\": mi, mitex"] if use_mitex_flow else []),
         '#set page(',
         '  paper: "a4",',
         '  margin: (x: 1.5cm, y: 1.8cm),',
@@ -1725,7 +1741,9 @@ def _render_typst_flow(
         trans = (it.get("translation") or "").strip()
         if not orig and not trans:
             continue
-        bi_lines.append(f'  [{escape_typst(orig)}], [{escape_typst(trans)}],')
+        orig_expr = typst_rich_text_expr(orig, use_mitex=use_mitex_flow) if use_mitex_flow else escape_typst(orig)
+        trans_expr = typst_rich_text_expr(trans, use_mitex=use_mitex_flow) if use_mitex_flow else escape_typst(trans)
+        bi_lines.append(f'  [{orig_expr}], [{trans_expr}],')
     bi_lines.append(')')
     bi_typ.write_text("\n".join(bi_lines), encoding="utf-8")
     proc_bi = subprocess.run([typst_bin, "compile", str(bi_typ), str(output_merged)], capture_output=True, text=True)

@@ -241,7 +241,7 @@ def _compact_ocr_math_whitespace(expr: str) -> str:
         s = re.sub(r"_\{\s*([^{}]+?)\s*\}", lambda m: "_{" + m.group(1).strip() + "}", s)
         s = re.sub(r"\^\{\s*([^{}]+?)\s*\}", lambda m: "^{" + m.group(1).strip() + "}", s)
         s = re.sub(r"(\\[A-Za-z]+|[A-Za-z0-9\}\)\]])\s+([_^])", r"\1\2", s)
-        s = re.sub(r"\\(frac|dfrac|tfrac|sqrt|hat|bar|tilde|vec|mathcal|mathrm|mathbf|mathbb|operatorname)\s+\{", r"\\\1{", s)
+        s = re.sub(r"\\(frac|dfrac|tfrac|sqrt|hat|bar|tilde|vec|widehat|widetilde|overline|underline|binom|mathcal|mathrm|mathbf|mathbb|operatorname|text|textrm|textbf|textit|boldsymbol|bm)\s+\{", r"\\\1{", s)
     s = re.sub(r"\(\s+", "(", s)
     s = re.sub(r"\s+\)", ")", s)
     s = re.sub(r"\[\s+", "[", s)
@@ -276,10 +276,16 @@ def prepare_formula_for_render(expr: str, *, display: bool = False) -> str:
     s = re.sub(r"\\langlen\b", r"\\langle n", s)
     s = re.sub(r"\\angle(?=[A-Za-z])", r"\\angle ", s)
     s = re.sub(r"\\textsuperscript\s*\{\s*([^{}]+?)\s*\}", r"^{\1}", s)
-    s = re.sub(r"\\(?: textcircled|circled)\s*\{\s*\\times\s*\}", r"\\otimes", s)
+    s = re.sub(r"\\(?:textcircled|circled)\s*\{\s*\\times\s*\}", r"\\otimes", s)
     s = re.sub(r"\\(?:textcircled|circled)\s*\{\s*\\parallel\s*\}", r"\\circ", s)
     s = re.sub(r"\\(?:textcircled|circled)\s*\{\s*([^{}]+?)\s*\}", r"\1", s)
     s = re.sub(r"\\(?:scriptstyle|scriptscriptstyle|textstyle|displaystyle)\b\s*", "", s)
+    s = re.sub(
+        r"([_^])\{(max|min|curr|current|remain|load|hist|early|avail|waste|limit|actual|estimated|term|conf|idle|obs|avg|tot|total|opt|init|base|ref|src|dst)\}",
+        r"\1{\\mathrm{\2}}",
+        s,
+    )
+    s = re.sub(r"\\S(?=[\s\d.]|$)", "§", s)
     s = normalize_angstrom_in_math(s)
     return s
 

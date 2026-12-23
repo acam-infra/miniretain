@@ -33,16 +33,17 @@ def classify_error(exc: Exception) -> tuple[str, float | None]:
 
     if "HTTP 429" in msg or "429" in msg and "rate" in msg.lower():
         return "rate_limit", retry_after
+    if (
+        isinstance(exc, (TimeoutError, socket.timeout))
+        or "timed out" in msg.lower()
+        or "i/o timeout" in msg.lower()
+        or "timeout" in msg.lower()
+    ):
+        return "timeout", None
     if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 400", "HTTP 404")):
         return "fatal", None
     if any(code in msg for code in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")):
         return "transient_http", retry_after
-    if (
-        isinstance(exc, (TimeoutError, socket.timeout))
-        or "timed out" in msg.lower()
-        or "timeout" in msg.lower()
-    ):
-        return "timeout", None
     if (
         isinstance(exc, (json.JSONDecodeError, ValueError))
         or "json" in msg.lower()

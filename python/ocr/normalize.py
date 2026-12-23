@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import statistics
 
-_CAPTION_RE = re.compile(r"^\s*(?:Fig\.|Figure|Table|Algorithm)\s*\d+[\s:.\-]", re.IGNORECASE)
+_CAPTION_RE = re.compile(r"^\s*(?:Fig\.|Figure|Table|Tab\.|Algorithm)\s*(?:\d+(?:\.\d+)?|[IVXLCDM]+)\s*[:.\-—]", re.IGNORECASE)
 _HEADING_RE = re.compile(
     r"^\s*(?:(?:[IVX]+|[0-9]+(?:\.[0-9]+)*)\.\s+\S+|Abstract\b|Introduction\b|Conclusion\b|References\b|Acknowledgments?\b)",
     re.IGNORECASE,
@@ -109,8 +109,13 @@ def _is_code_listing(text: str) -> bool:
         return True
     if _CODE_IMPORT_RE.search(s_nomath) and len(s) < 220:
         return True
-    if len(s) <= 160 and (_CODE_SNAKE_RE.search(s_nomath) or _CODE_CALL_RE.search(s_nomath) or _CODE_ASSIGN_RE.search(s_nomath)):
+    if len(s) <= 160 and _CODE_ASSIGN_RE.search(s_nomath):
         return True
+    if len(s) <= 160:
+        code_hits = len(_CODE_SNAKE_RE.findall(s_nomath)) + len(_CODE_CALL_RE.findall(s_nomath))
+        has_prose = bool(re.search(r"\b(?:the|is|are|was|were|we|our|this|that|with|from|which|can|will|shows|compares)\b", s_nomath, re.IGNORECASE))
+        if code_hits >= 2 or (code_hits == 1 and (not has_prose or len(s_nomath.split()) <= 6)):
+            return True
     if re.search(r"\b[a-z_]\w*\s*:\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", s_nomath) or '"""' in s_nomath or "'''" in s_nomath:
         return True
     return False
@@ -183,6 +188,16 @@ def _overlap_ratio(inner: list[float], outer: list[float], pad: float = 2.0) -> 
     return inter / area if area > 0 else 0.0
 
 
+def _clip_rect_to_page(r: list[float], pw: float, ph: float) -> list[float] | None:
+    x0 = max(0.0, float(r[0]))
+    y0 = max(0.0, float(r[1]))
+    x1 = min(pw, float(r[2]))
+    y1 = min(ph, float(r[3]))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return [x0, y0, x1, y1]
+
+
 def cluster_figure_regions(
     drawing_rects: list[list[float]],
     image_rects: list[list[float]],
@@ -193,17 +208,23 @@ def cluster_figure_regions(
     """Cluster nearby vector drawings and images into figure bounding boxes."""
     rects: list[list[float]] = []
     for r in drawing_rects:
-        w, h = r[2] - r[0], r[3] - r[1]
-        if w > page_width * 0.96 and h > page_height * 0.96:
+        raw_w, raw_h = float(r[2]) - float(r[0]), float(r[3]) - float(r[1])
+        if (raw_w > page_width * 0.96 and raw_h > page_height * 0.96) or raw_w > page_width * 1.15 or raw_h > page_height * 1.15:
             continue
+        cr = _clip_rect_to_page(r, page_width, page_height)
+        if cr is None:
+            continue
+        w, h = cr[2] - cr[0], cr[3] - cr[1]
         if w < 2.0 and h < 2.0:
             continue
-        rects.append([float(r[0]), float(r[1]), float(r[2]), float(r[3])])
+        rects.append(cr)
     for r in image_rects:
-        w, h = r[2] - r[0], r[3] - r[1]
-        if w > page_width * 0.96 and h > page_height * 0.96:
+        raw_w, raw_h = float(r[2]) - float(r[0]), float(r[3]) - float(r[1])
+        if (raw_w > page_width * 0.96 and raw_h > page_height * 0.96) or raw_w > page_width * 1.15 or raw_h > page_height * 1.15:
             continue
-        rects.append([float(r[0]), float(r[1]), float(r[2]), float(r[3])])
+        cr = _clip_rect_to_page(r, page_width, page_height)
+        if cr is not None:
+            rects.append(cr)
 
     if not rects:
         return []
@@ -426,8 +447,21 @@ def normalize_pages(
                 translate = False
                 preserve_reason = "table"
                 redact_source = False
-            elif bbox and any(_overlap_ratio(bbox, fr, pad=4.0) >= 0.5 for fr in figure_regions):
-                if len(text) <= 120 or (bbox[2] - bbox[0]) < page_w * 0.35:
+            elif (
+                bbox
+                and role_hint != "heading"
+                and not _HEADING_RE.match(text)
+                and not _APPENDIX_HEADING_RE.match(text)
+                and not (bbox[1] < page_h * 0.065 and bbox[3] < page_h * 0.08 and len(text) < 90)
+                and any(_overlap_ratio(bbox, fr, pad=4.0) >= 0.5 for fr in figure_regions)
+            ):
+                bw = bbox[2] - bbox[0]
+                is_prose_like = (
+                    len(text) >= 65
+                    and bw >= page_w * 0.32
+                    and (not font_size or font_size >= median_font * 0.88)
+                )
+                if not is_prose_like and (len(text) <= 120 or bw < page_w * 0.35):
                     layout_role = "figure_label"
                     translate = False
                     preserve_reason = "figure_label"
@@ -493,7 +527,7 @@ def normalize_pages(
                 layout_role = "heading"
                 in_references = False
                 translate = True
-            elif _is_code_listing(text):
+            elif role_hint != "heading" and _is_code_listing(text):
                 layout_role = "figure_label"
                 translate = False
                 preserve_reason = "code_listing"
@@ -525,7 +559,7 @@ def normalize_pages(
                 translate = False
                 preserve_reason = "author_affiliation"
                 redact_source = False
-            elif role_hint != "reference" and _HEADING_RE.match(text) and len(text) < 120:
+            elif (role_hint == "heading" and len(text) < 120) or (role_hint != "reference" and _HEADING_RE.match(text) and len(text) < 120):
                 layout_role = "heading"
                 if re.match(r"^\s*(?:Abstract|1\.?\s+Introduction)\b", text, re.IGNORECASE):
                     seen_abstract = True
@@ -547,8 +581,10 @@ def normalize_pages(
                 translate = bool(b["policy"]["translate"])
                 preserve_reason = b["policy"].get("preserve_reason", preserve_reason)
                 redact_source = bool(b["policy"].get("redact_source", translate))
+                if not translate and preserve_reason == "formula":
+                    layout_role = "formula"
 
-            final_text = raw_text if translate else text
+            final_text = raw_text if (translate or layout_role in {"formula", "algorithm"}) else text
 
             nb = {
                 "block_id": b["block_id"],
@@ -675,8 +711,11 @@ def normalize_pages(
         def _box_area(box: list[float]) -> float:
             return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
 
+        _protected_child_roles = {"title", "heading", "caption"}
         for child in norm_blocks:
             if not child["policy"]["translate"] or not child.get("bbox"):
+                continue
+            if child.get("layout_role") in _protected_child_roles:
                 continue
             cb = child["bbox"]
             c_area = _box_area(cb)
@@ -684,6 +723,7 @@ def normalize_pages(
                 continue
             best_parent = None
             best_p_area = float("inf")
+            c_txt_norm = " ".join((child.get("text") or "").split())
             for parent in norm_blocks:
                 if parent is child or not parent["policy"]["translate"] or not parent.get("bbox"):
                     continue
@@ -694,8 +734,15 @@ def normalize_pages(
                 if p_area <= c_area * 1.05:
                     continue
                 if _overlap_ratio(cb, pb, pad=1.0) >= 0.85 and p_area < best_p_area:
-                    best_parent = parent
-                    best_p_area = p_area
+                    p_txt_norm = " ".join((parent.get("text") or "").split())
+                    is_narrow_inline_frag = (
+                        len(c_txt_norm) <= 80
+                        and (cb[2] - cb[0]) < (pb[2] - pb[0]) * 0.65
+                        and (cb[3] - cb[1]) <= 20.0
+                    )
+                    if (c_txt_norm and c_txt_norm in p_txt_norm) or len(c_txt_norm) <= 12 or is_narrow_inline_frag:
+                        best_parent = parent
+                        best_p_area = p_area
             if best_parent is not None:
                 c_txt = " ".join(child["text"].split())
                 p_txt = " ".join(best_parent["text"].split())
@@ -805,7 +852,7 @@ def normalize_pages(
                 text_dup = (ta == tb) or (min(len(ta), len(tb)) >= 20 and (ta in tb or tb in ta))
                 ra = role_prio.get(ba_blk.get("layout_role", "body"), 0)
                 rb = role_prio.get(bb_blk.get("layout_role", "body"), 0)
-                if iou < 0.45 and not (text_dup or min(len(ta), len(tb)) < 20 or ra != rb):
+                if iou < 0.45 and not (text_dup or (min_ov >= 0.85 and (ta in tb or tb in ta))):
                     continue
                 key_a = (ra, len(ta), _box_area(ba_blk["bbox"]), -int(ba_blk.get("reading_order", ia)))
                 key_b = (rb, len(tb), _box_area(bb_blk["bbox"]), -int(bb_blk.get("reading_order", ib)))

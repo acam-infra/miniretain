@@ -42,7 +42,10 @@ def _looks_like_non_math_dollar(inner: str, after_char: str = "") -> bool:
         return True
     if re.match(r"^\d[\d,.\s]*(?:[-–—]|to|and|or)?$", inner, re.IGNORECASE):
         return True
-    if re.match(r"^\d", inner) and not any(ch in inner for ch in r"\^_{}=<>"):
+    if re.match(r"^\d", inner) and not (
+        re.search(r"[\\^_{}=<>]|[+\-−*]\s*[A-Za-z0-9\\(]", inner)
+        or re.fullmatch(r"\d+(?:\.\d+)?\+", inner)
+    ):
         return True
     if re.search(r"[\u4e00-\u9fff\u3040-\u30ff]", inner) and "\\" not in inner:
         return True

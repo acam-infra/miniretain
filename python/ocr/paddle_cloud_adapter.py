@@ -538,6 +538,8 @@ class PaddleCloudOCRProvider(OCRProvider):
                         blk_entry["layout_role_hint"] = "author_affiliation"
                     elif is_title and page_idx == 0:
                         blk_entry["layout_role_hint"] = "title"
+                    elif is_heading:
+                        blk_entry["layout_role_hint"] = "heading"
                     if is_formula:
                         blk_entry["policy"] = {"translate": False, "preserve_reason": "formula", "redact_source": False}
                     blocks.append(blk_entry)

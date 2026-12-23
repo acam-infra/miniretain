@@ -59,7 +59,10 @@ def _is_verbatim_untranslated_echo(item: dict, translation: str, target_lang: st
     if role in _EXEMPT_ECHO_ROLES:
         return False
     src = (item.get("text") or "").strip()
-    if len(src) < 40 or _CJK_CHAR_RE.search(translation):
+    if len(src) < 40:
+        return False
+    cjk_count = len(_CJK_CHAR_RE.findall(translation or ""))
+    if cjk_count >= 6 or (cjk_count > 0 and len(src) < 120):
         return False
     if re.search(r"[a-z0-9\-]+/[a-z0-9\-]+", src) and " " not in src.strip():
         return False
@@ -98,7 +101,16 @@ def _is_verbatim_untranslated_echo(item: dict, translation: str, target_lang: st
         if len(lower_content) < 4:
             return False
     rem_trans = _strip_protected_fragments(translation)
-    return translation.strip() == src or rem_trans == rem_src
+    if translation.strip() == src or rem_trans == rem_src:
+        return True
+    if len(rem_src) >= 120 and cjk_count < 6:
+        if rem_src in rem_trans:
+            return True
+        src_words = _LATIN_WORD_RE.findall(rem_src.lower())
+        trn_words = set(_LATIN_WORD_RE.findall(rem_trans.lower()))
+        if len(src_words) >= 15 and sum(1 for w in src_words if w in trn_words) / len(src_words) >= 0.85:
+            return True
+    return False
 
 
 def _is_tailnet_or_local(url: str) -> bool:
@@ -340,7 +352,7 @@ class OpenAICompatLLMClient:
                 err_str = f"LLM HTTP {exc.code}{ra_note} (slot={slot.slot_id}): {detail}"
                 pool.release_failure(slot, is_rate_limit=is_rl, cooldown_s=cooldown, error_msg=err_str)
                 last_exc = RuntimeError(err_str)
-                if exc.code in (401, 403, 400) and len(pool.slots) <= 1:
+                if exc.code in (401, 403, 400) and len(pool.slots) <= 1 and "timeout" not in detail.lower():
                     raise last_exc from exc
             except Exception as exc:  # noqa: BLE001
                 err_str = f"LLM error (slot={slot.slot_id}): {exc}"
@@ -352,7 +364,10 @@ class OpenAICompatLLMClient:
                 raise last_exc
             raise RuntimeError("LLM pool exhausted without response")
 
-        content = data["choices"][0]["message"]["content"]
+        choice0 = data["choices"][0]
+        if choice0.get("finish_reason") == "length":
+            raise ValueError("LLM response truncated (finish_reason=length)")
+        content = choice0["message"]["content"]
         mapping = _extract_json_object(content)
         out = []
         for item in items:
@@ -378,6 +393,12 @@ class OpenAICompatLLMClient:
             actual_toks = set(re.findall(r"⟪F\d+⟫", cleaned))
             if actual_toks - expected_toks:
                 out.append({"block_id": bid, "status": "empty", "translation": None, "error": f"foreign formula tokens {sorted(actual_toks - expected_toks)} for {bid}"})
+                continue
+            if expected_toks - actual_toks:
+                out.append({"block_id": bid, "status": "empty", "translation": None, "error": f"missing formula tokens {sorted(expected_toks - actual_toks)} for {bid}"})
+                continue
+            if len(items) > 1 and len(src_raw) >= 150 and len(cleaned_nomark) < max(20, int(len(src_raw) * 0.08)):
+                out.append({"block_id": bid, "status": "empty", "translation": None, "error": f"suspiciously short translation for {bid}"})
                 continue
             if _is_verbatim_untranslated_echo(item, cleaned, target_lang):
                 out.append({"block_id": bid, "status": "empty", "translation": None, "error": f"untranslated verbatim echo for {bid}"})

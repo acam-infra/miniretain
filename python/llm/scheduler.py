@@ -259,10 +259,10 @@ class Scheduler:
                             cause = exc.cause if isinstance(exc, _BatchExecutionError) else exc
                             batch_attempts = exc.attempts if isinstance(exc, _BatchExecutionError) else 1
                             err_msg = str(cause)
-                            if (
-                                self.max_retries > 0
-                                and len(indexed_batch) > 4
-                                and self.retry_policy.decide(cause, self.max_retries).category in ("timeout", "parse_error")
+                            _err_cat = self.retry_policy.decide(cause, self.max_retries).category
+                            if self.max_retries > 0 and (
+                                (_err_cat == "parse_error" and len(indexed_batch) > 1)
+                                or (_err_cat == "timeout" and len(indexed_batch) > 4)
                             ):
                                 # Preserve the parent batch's actual call attempts before splitting into halves.
                                 for orig_idx, _ in indexed_batch:
@@ -345,7 +345,7 @@ class Scheduler:
                             if rec["status"] in ("missing", "empty"):
                                 should_requeue = True
                             elif retry_exc is not None:
-                                dec = self.retry_policy.decide(retry_exc, item_retry_counts[orig_idx] - 1)
+                                dec = self.retry_policy.decide(retry_exc, max(0, item_retry_counts[orig_idx] - 1))
                                 if dec.retryable:
                                     should_requeue = True
                                     requeue_delay = dec.delay_s
